@@ -105,5 +105,17 @@
       "formal-methods",
       "ai-coding"
     ]
+  },
+  {
+    "id": "critical-thinking-when-agents-do-the-work",
+    "title": "Critical thinking when agents do the work",
+    "url": "https://x.com/addyosmani/status/2117512471930167377",
+    "author": "Addy Osmani",
+    "savedAt": "2026-11-09",
+    "note": "A practical guide to keeping judgment active when agents take over execution. Its advice on forming your own hypotheses, examining what passing checks actually establish, and maintaining the skills needed for review helps keep understanding from falling behind output.",
+    "tags": [
+      "ai-coding",
+      "software-engineering"
+    ]
   }
 ]
