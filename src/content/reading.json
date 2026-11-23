@@ -117,5 +117,17 @@
       "ai-coding",
       "software-engineering"
     ]
+  },
+  {
+    "id": "tlaps-bench",
+    "title": "TLAPS-Bench: Formally Proving Correctness Of Real-World System Specifications With TLA+ Proof System",
+    "url": "https://muratbuffalo.blogspot.com/2026/11/tlaps-bench-formally-proving.html",
+    "author": "Murat Demirbas",
+    "savedAt": "2026-11-19",
+    "note": "Worth reading for the way Tilapia combines model-checker counterexamples with TLAPS to refine candidate invariants before attempting a proof. Its safeguards around fixed specifications and proof dependencies, alongside the discussion of proof readability, make this useful for designing trustworthy proof-generating agents.",
+    "tags": [
+      "formal-methods",
+      "agent-engineering"
+    ]
   }
 ]
