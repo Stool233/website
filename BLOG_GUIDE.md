@@ -44,6 +44,10 @@ order: 1
 1. `cloud-agents-api-architecture.md`（Durable State, Disposable Compute: How We Built Our Cloud Agents API）
 2. `agent-harness-performance-takehome.md`（Building a Lab for the Model）
 
+## TLA+ 代码高亮
+
+在 Markdown 和 MDX 文章里，TLA+ 代码块用 `tlaplus` 标记，也可以写 `tla` 或 `tla+`。单独的公式和完整的 `.tla` 模块都能高亮。TLC 的 `.cfg` 配置用 `tlc`，执行轨迹和日志用 `text`。
+
 ## 验证
 
 ```sh
