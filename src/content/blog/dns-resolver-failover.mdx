@@ -1,14 +1,11 @@
 ---
 title: "Why Did We Assume the Second DNS Server Was a Backup?"
-subtitle: "What the RFCs require, what glibc does, and what we took for granted"
 description: "We followed a DNS lookup through agentgateway to find out what two nameserver entries in /etc/resolv.conf actually guarantee."
 date: "2026-12-07"
 tags: ["software-engineering", "formal-methods"]
 ---
 
-We recently traced DNS lookups in agentgateway, an HTTP proxy we run in Kubernetes. If we give the gateway a hostname for an upstream service, it has to look up the IP address before it can connect and forward a request.
-
-Here are the three relevant lines from the gateway pod’s `/etc/resolv.conf`, with example IP addresses in place of ours.
+We recently looked into how agentgateway, an HTTP proxy we run in Kubernetes, resolves hostnames. The pod’s `/etc/resolv.conf` listed two DNS servers. We’ve substituted example IP addresses here.
 
 ```text
 nameserver 192.0.2.1
@@ -16,109 +13,67 @@ nameserver 192.0.2.2
 options timeout:1
 ```
 
-To our operations team, those two `nameserver` lines meant a primary and a backup. The client would query the first server and give it a second to reply. If it heard nothing by then, it would try the second server.
+Our ops team read those two `nameserver` entries as a primary and a backup. The client would ask the first server, give it a second to reply, then try the second server if it heard nothing.
 
-We’d seen that sequence play out across the services we ran. Until we looked at agentgateway, we’d had little reason to question it.
+We’d all taken that for granted. It took tracing a lookup through agentgateway to realize that those three lines alone couldn’t guarantee that sequence.
 
-**Do those three lines alone guarantee that the client will wait for the first server to time out before querying the second?**
+## How Does agentgateway Query the Two DNS Servers?
 
-## When Does agentgateway Query the Second DNS Server?
+We followed the [code that opens an upstream connection](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/crates/agentgateway/src/client/mod.rs#L422-L437). On a DNS cache miss, agentgateway calls [`lookup_ip()` in the Hickory DNS resolver](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/crates/agentgateway/src/client/dns.rs#L127-L156).
 
-We followed the [code that opens an upstream connection](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/crates/agentgateway/src/client/mod.rs#L422-L437). The gateway checks its own DNS cache first. On a miss, it calls [`lookup_ip()` in the Hickory DNS resolver](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/crates/agentgateway/src/client/dns.rs#L127-L156).
+At startup, Hickory reads the two server addresses from [`/etc/resolv.conf`](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/crates/agentgateway/src/config.rs#L64-L74). Our build used [Hickory 0.26.1](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/Cargo.lock#L3040-L3041), which defaults to querying [up to two servers in parallel](https://docs.rs/hickory-resolver/0.26.1/hickory_resolver/config/struct.ResolverOpts.html#structfield.num_concurrent_reqs). [agentgateway keeps that default](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/crates/agentgateway/src/config.rs#L724-L761). We had exactly two servers, so Hickory could [send the same query to both](https://github.com/hickory-dns/hickory-dns/blob/v0.26.1/crates/resolver/src/name_server_pool.rs#L337-L378) without waiting for the first to time out.
 
-At startup, agentgateway uses Hickory to read both server addresses from [`/etc/resolv.conf`](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/crates/agentgateway/src/config.rs#L64-L74). Once it has the addresses, how many servers does Hickory query at a time?
+Hickory uses [`timeout:1`](https://github.com/hickory-dns/hickory-dns/blob/v0.26.1/crates/resolver/src/system_conf/unix.rs#L78-L86) to [set a deadline for the whole round of queries](https://github.com/hickory-dns/hickory-dns/blob/v0.26.1/crates/resolver/src/name_server_pool.rs#L286-L313). It can spend that second waiting for replies from both servers.
 
-The build we investigated used [Hickory 0.26.1](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/Cargo.lock#L3040-L3041). That version defaults to querying [up to two servers in parallel](https://docs.rs/hickory-resolver/0.26.1/hickory_resolver/config/struct.ResolverOpts.html#structfield.num_concurrent_reqs), and [agentgateway keeps that default](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/crates/agentgateway/src/config.rs#L724-L761). We had exactly two servers. Hickory could [send the same query to both](https://github.com/hickory-dns/hickory-dns/blob/v0.26.1/crates/resolver/src/name_server_pool.rs#L337-L378) without waiting for the first to time out.
+We tested this locally with two mock DNS servers. The first received packets but never replied. Both servers saw the same query in well under a second.
 
-So what does [`timeout:1`](https://github.com/hickory-dns/hickory-dns/blob/v0.26.1/crates/resolver/src/system_conf/unix.rs#L78-L86) do? It [sets a deadline for the whole round of queries](https://github.com/hickory-dns/hickory-dns/blob/v0.26.1/crates/resolver/src/name_server_pool.rs#L286-L313). Hickory can spend that second waiting for replies from both servers.
-
-We ran a local test with two mock DNS servers and held off on sending any replies. Both servers received the same query before the deadline we’d set for the test.
-
-What if both return valid IP addresses? The gateway uses the address from whichever reply reaches Hickory first.
-
-**Even when the primary answers on time, agentgateway can end up using the address from the backup.**
+The code also tells us what happens if both servers return valid IP addresses. Hickory uses the first answer it processes. Even when the first server answers on time, agentgateway can end up using the address from the second.
 
 ## Why Hadn’t We Seen This Before?
 
-In our experience running other services, if the primary returned an address within a second, the backup never even saw the query.
+In the other services we ran, if the first server returned an address within a second, the second server never even saw the query.
 
-Python, Java, and Node.js were all common in those services. We tried the built-in HTTP client in each to see whether the second DNS server would get a query before the first timed out.
+Python, Java, and Node.js were all common in those services. We tested `urllib.request` in Python, `HttpClient` in Java, and [`http.get()`](https://nodejs.org/docs/latest-v24.x/api/dns.html#implementation-considerations) in Node.js. Each ran in its own Linux container with the same DNS configuration. The first server received queries but never replied. The second answered as usual. All three clients waited about a second before querying the second server.
 
-We ran each client in its own Linux container. All three had the same two DNS servers and `timeout:1` in `/etc/resolv.conf`. The first server received queries but never replied. The second returned an address as usual. We started the clock when our test harness received the first query packet and recorded when the second server saw its first query.
+We traced the lookups one step further. All three HTTP clients called the system’s `getaddrinfo()`, and in each container that function came from glibc. Its resolver reads [`/etc/resolv.conf`](https://github.com/bminor/glibc/blob/glibc-2.36/resolv/res_init.c#L370-L420) and by default [tries the servers in the order listed](https://github.com/bminor/glibc/blob/glibc-2.36/resolv/res_send.c#L346-L385). If the first server stays silent, glibc [waits for the query to time out](https://github.com/bminor/glibc/blob/glibc-2.36/resolv/res_send.c#L990-L1031) before trying the next one.
 
-| HTTP client | Time until the second DNS server saw its first query |
-| --- | ---: |
-| Python `urllib.request` | 1000 ms |
-| Java `HttpClient` | 1001 ms |
-| Node.js [`http.get()`](https://nodejs.org/docs/latest-v24.x/api/dns.html#implementation-considerations) | 1006 ms |
-
-All three clients waited about a second, just as we’d expected. Why did the timings agree so closely across three languages?
-
-We followed the code in each client and ended up at the same function, `getaddrinfo()`. In all three containers, that function came from glibc.
-
-The DNS resolver in glibc reads the server addresses from [`/etc/resolv.conf`](https://github.com/bminor/glibc/blob/glibc-2.36/resolv/res_init.c#L370-L420). By default, [glibc 2.36 tries the servers in the order listed](https://github.com/bminor/glibc/blob/glibc-2.36/resolv/res_send.c#L346-L385). If the first server stays silent, glibc [waits for the query to time out](https://github.com/bminor/glibc/blob/glibc-2.36/resolv/res_send.c#L990-L1031) before trying the second.
-
-We’d tested three HTTP clients and just one DNS resolver.
-
-agentgateway read the same two addresses from `/etc/resolv.conf`, but Hickory sent the queries. **Reading the system’s DNS configuration and using the system’s DNS resolver are two different things.**
+We’d tried three languages and used the same resolver every time. agentgateway also read `/etc/resolv.conf`, but Hickory sent the queries. Reading the system’s DNS configuration and using the system’s DNS resolver are two separate decisions.
 
 ## Does `/etc/resolv.conf` Specify the Query Order?
 
-Since glibc and Hickory both read this file, we looked up the [Linux manual page for `resolv.conf(5)`](https://man7.org/linux/man-pages/man5/resolv.conf.5.html) to see what the order of the two `nameserver` entries meant.
+Both resolvers read the same file, so we looked up what the [Linux manual page for `resolv.conf(5)`](https://man7.org/linux/man-pages/man5/resolv.conf.5.html) says about the order of the entries.
 
 > If there are multiple servers, the resolver library queries them in the order listed.
 
-The manual goes on to say that if the query to the first server times out, the resolver tries the next one. At first glance, Hickory seemed to contradict the manual.
+The manual goes on to say that if the query to the first server times out, the resolver tries the next one.
 
-Then we went back to the first paragraph. On this page, “the resolver library” refers to the DNS routines in the C library. The [Linux man-pages project](https://www.kernel.org/doc/man-pages/), which maintains this page, focuses primarily on glibc when documenting the C library.
+At first glance, Hickory seemed to contradict the manual. But the opening paragraph explains what “the resolver library” means here. It refers to the DNS routines in the C library. The [Linux man-pages project](https://www.kernel.org/doc/man-pages/) focuses primarily on glibc when documenting the C library.
 
-Our three HTTP clients had reproduced the glibc default described in the manual. To find out whether an independent resolver like Hickory also had to wait, we turned to the DNS RFCs.
+The manual describes glibc’s default query order. It can’t dictate what an independent resolver like Hickory does.
 
-## What Do the DNS RFCs Say About Query Order?
+## What Do the DNS RFCs Say?
 
-[RFC 1034 §5.3.1](https://www.rfc-editor.org/rfc/rfc1034.html#section-5.3.1) mentions a configuration file, too. A client-side resolver, or *stub resolver*, asks recursive DNS servers to do the work of finding an answer. It needs a list of their addresses. That’s what the two `nameserver` lines give it.
-
-Here’s what [RFC 1123 §6.1.3.1](https://www.rfc-editor.org/rfc/rfc1123.html#section-6.1.3.1) says about using that list.
+[RFC 1034 §5.3.1](https://www.rfc-editor.org/rfc/rfc1034.html#section-5.3.1) explains why a client-side resolver, or *stub resolver*, needs a list of recursive DNS servers. That’s the list we supplied with our two `nameserver` entries. Here’s what [RFC 1123 §6.1.3.1](https://www.rfc-editor.org/rfc/rfc1123.html#section-6.1.3.1) says about using it.
 
 > At a minimum, the stub resolver MUST be capable of directing its requests to redundant recursive name servers.
 
-The key words are `MUST be capable of`. The resolver **must be able to send queries to more than one recursive DNS server**. This clause says nothing about whether it has to wait for the first server to time out before asking the second.
+`MUST be capable of` requires the resolver to be able to send requests to more than one recursive DNS server. The clause says nothing about waiting for the first to time out before asking the second.
 
-## How a glibc Default Became Conventional Wisdom
+## Where Our Rule of Thumb Came From
 
-With `timeout:1` and a silent first server, we’d predicted that the second server would see a query after one second. The Python, Java, and Node.js results were all within 6 milliseconds of that prediction.
+Even though the RFC left the timing open, our experience had served us well. We could have tried several more languages with the same `/etc/resolv.conf`. As long as glibc handled the lookups, we’d probably have seen the same one-second wait when the first server stayed silent.
 
-We could have tried several more languages. As long as glibc was doing the lookups, we’d probably have seen much the same thing.
+When you’re running a service, you rarely have a reason to ask which library sends the DNS packets. After seeing the same behavior across so many services and languages, we read “two `nameserver` entries” as “a primary and a backup.”
 
-We had a pretty good understanding of how glibc worked. After seeing the same behavior across so many services and languages, we’d gradually stopped mentioning glibc.
+Our rule of thumb described glibc’s default behavior quite accurately. We’d mistaken it for a requirement of the DNS protocol.
 
-“By default, glibc waits for the first DNS server to time out before querying the second” had become “If you configure two DNS servers, the client has to wait for the first to time out before querying the second.”
+## Expressing the Difference in TLA+
 
-## Revisiting DNS Failover with TLA+
+We wrote down both query strategies in [TLA+](https://lamport.azurewebsites.net/tla/high-level-view.html) so we could check each one against the requirement in RFC 1123 and then against our idea of a backup.
 
-While writing this post, we used [TLA+](https://lamport.azurewebsites.net/tla/high-level-view.html) to spell out what our notion of a backup added to the requirement in RFC 1123.
+We’ll model one round of queries to `N` DNS servers. The client queries each server at most once. Each server either returns a usable address or stays silent. The round ends as soon as the client gets an address.
 
-Take the two servers in our example. As we read `MUST be capable of`, we should be able to pick either server and find at least one execution in which the client queries it.
-
-Our idea of a backup went further. In every execution where the client queries the second server, the query to the first must already have timed out.
-
-We wrote simplified specifications for the two query strategies. Here’s one trace from each model, stopping just as the client sends a query to the second server.
-
-```text
-glibc     Send(1) → Expire({1}) → Send(2)
-
-Hickory   Send(1) → Send(2)
-```
-
-Each trace shows that the resolver in that model can query both servers.
-
-The glibc trace tells us that the client waited this time. To establish that it always waits, we’d have to check every possible execution of the model.
-
-For Hickory, that one trace is enough to disprove our assumption.
-
-Both specifications model a single round of queries with `N` DNS servers. The client queries each server at most once. Each server either returns a usable address or stays silent. The round ends as soon as the client gets an address.
-
-In the glibc model, `order` records the sequence in which the client queried the servers. The set `pending` tells us which servers the client is still waiting to hear from.
+The glibc model queries one server at a time, in the order listed.
 
 ```tlaplus
 GlibcNext ==
@@ -128,9 +83,9 @@ GlibcNext ==
     \/ Expire(pending)
 ```
 
-Notice the condition `pending = {}` just before `Send`. As long as the client is waiting for a reply from one server, it can’t query the next.
+Here `pending` keeps track of the servers the client is still waiting to hear from. The sequence `order` records which servers it queried and in what order. Sending the next query requires `pending = {}`. As long as the client is waiting for a reply, it can’t query the next server.
 
-In our deployment, both servers fit in a single batch. Here’s how we modeled Hickory in that setting.
+Both servers in our agentgateway configuration fit in one batch. The Hickory model drops that condition.
 
 ```tlaplus
 SendAny == \E i \in Servers : Send(i)
@@ -141,122 +96,74 @@ HickoryNext ==
     \/ Expire(Servers)
 ```
 
-There’s no `pending = {}` condition here. As soon as the client has sent a query to the first server, it can send one to the second.
+`SendAny` can pick any server the client hasn’t queried yet, even while other queries are outstanding.
 
-We wrote the waiting rule as a separate property. Before the client can query a server, its queries to all the preceding servers in the list must have timed out. The set `sent` contains the servers the client has queried. The set `expired` contains the servers for which the client has already timed out.
+We modeled our reading of `MUST be capable of` in RFC 1123 as a **reachability** check. For each server in the list, we should be able to find at least one execution in which the client queries it.
 
-```tlaplus
-NoEarlyQuery ==
-    [](\A i \in sent : 1..(i - 1) \subseteq expired)
-```
-
-We set `N = 2` and checked both models with TLC, the TLA+ model checker.
-
-| Query strategy | Can the client query each server? | Does `NoEarlyQuery` hold? |
-| --- | :---: | :---: |
-| glibc | Yes | Yes |
-| Hickory | Yes | No |
-
-If we’d used the RFCs to write a resolver specification before looking at agentgateway, we might well have included `NoEarlyQuery` out of habit.
-
-The Hickory model would have failed that check. We might even have taken this counterexample to the Hickory maintainers and asked if we’d found a bug.
-
-```text
-Send(1) → Send(2)
-```
-
-TLC can tell us that the Hickory model violates `NoEarlyQuery`. To find out whether that requirement came from the RFC or from years of watching our own systems run, we have to read our specification alongside the RFC.
-
-## What Should an AI Read Besides the RFCs?
-
-Suppose we’re redesigning one component of a system that’s been in production for years. We give an AI the relevant RFCs and API documentation and ask it to write a specification, implement the component, and verify the implementation against the spec.
-
-If that component is a DNS resolver, the passage we quoted from RFC 1123 gives the AI no reason to include `NoEarlyQuery`.
-
-In our investigation, we’d assumed the second server was a backup. Once we understood how Hickory worked, we could simply change our minds. What if someone had already written that assumption into a monitoring rule?
-
-Imagine an alert that says “Primary DNS server timed out” whenever the second server receives a query.
-
-That rule might have worked for years while the services used glibc’s default query strategy. Switch to Hickory, and the alert could fire even when both servers are responding normally.
-
-A few paragraphs ago, the risk was putting `NoEarlyQuery` in the spec. If we want the alert to keep working as written, the risk is leaving it out. The monitoring rule has made `NoEarlyQuery` a compatibility requirement for this system.
-
-We could also change the alert and let the new resolver query both servers in parallel.
-
-The RFCs tell us what DNS requires. The glibc source tells us what choices its developers made. To find out whether changing one of those choices would set off a false alarm, we have to read the monitoring configuration.
-
-So before asking an AI to write a specification, we’d have it look at widely used implementations, too. Which decisions did the standard leave open? How did those implementations settle them?
-
-For every default the new design would change, we’d ask the AI to look for dependencies on the old behavior in the calling code, tests, monitoring rules, and runbooks.
-
-Even if the AI can prove that the new implementation satisfies every requirement we wrote down, we still have to work out which requirements belong in the specification.
-
-**The more widely an implementation is used, the easier it is to mistake its defaults for guarantees in the standard. Even when the standard says nothing about a particular behavior, production systems may already depend on it.**
-
----
-
-<details>
-<summary>Appendix · TLA+ specifications, TLC configuration, and two more experiments</summary>
-
-### Checking `MUST be capable of`
-
-[RFC 1123 §6.1.3.1](https://www.rfc-editor.org/rfc/rfc1123.html#section-6.1.3.1) requires a stub resolver to be able to send requests to redundant recursive DNS servers.
-
-For this example, we hold the server list fixed. For each server on the list, we look for an execution in which the client queries that server. Different executions can serve as evidence for different servers.
-
-We can use TLC’s invariant checker to look for such an execution. Pick a server, call it `Target`, and assert that the client never queries it.
+The set `sent` records which servers the client has queried. With the second server as our `Target`, we ask TLC, the TLA+ model checker, to test the claim that the client never queries it.
 
 ```tlaplus
 NeverTarget == Target \notin sent
 ```
 
-If TLC finds a counterexample, the trace shows exactly how the client can reach that server. We repeat this reachability check for each server on the list.
+A counterexample shows that the client **can query the second server**. By calling the second server a backup, we assumed the client could query it **only after the first server timed out**.
 
-This checks our interpretation of `MUST be capable of` in this scenario. Full DNS conformance involves many other requirements.
-
-### Two More Query Strategies
-
-We added two simple strategies to the model.
-
-- `OnlyFirstSpec` always queries the first server and stops there.
-- `PickOneSpec` picks any one server from the list and queries only that server, even if the query times out.
-
-We also added a [liveness property](https://lamport.azurewebsites.net/tla/book-02-02-27.pdf#page=107).
+We record timeouts in `expired`. By the time the client queries server `i`, all the servers that precede it in the list, `1..(i - 1)`, must already be in `expired`.
 
 ```tlaplus
-Progress == <>(answer # 0 \/ sent = Servers)
+NoEarlyQuery ==
+    \A i \in sent : 1..(i - 1) \subseteq expired
 ```
 
-If the client never gets an address, it must eventually query every server on the list.
+We used TLC’s `INVARIANT` check for `NeverTarget` once per server, then for `NoEarlyQuery` across all reachable states.
 
-With `N = 2`, we ran TLC on all four strategies.
+| Query strategy | Can the client query each server? | Does `NoEarlyQuery` always hold? |
+| --- | :---: | :---: |
+| glibc | Yes | Yes |
+| Hickory | Yes | No |
 
-| Strategy | Can the client query each server? | Will it eventually try both if neither replies? | Must server 1 time out before the client queries server 2? |
-| --- | :---: | :---: | :---: |
-| `GlibcSpec` | Yes | Yes | Yes |
-| `HickorySpec` | Yes | Yes | No |
-| `OnlyFirstSpec` | No | No | Yes |
-| `PickOneSpec` | Yes | No | No |
+Both glibc and Hickory meet this requirement in RFC 1123. They differ precisely where the RFC leaves the choice to the resolver.
 
-Look at the last two rows.
+We can turn the requirements in an RFC into a formal specification and verify that an implementation satisfies it.
 
-`OnlyFirstSpec` passes `NoEarlyQuery`. It never queries the second server, so it can never query it too early. A resolver that can’t fail over at all passes this check.
+But once we’ve used an implementation long enough, we start making assumptions about how it behaves. Some of those assumptions find their way into the code of legacy systems. Others go unwritten, passed on by engineers who’ve spent years running those systems.
 
-`PickOneSpec` passes the reachability checks. There’s an execution in which it picks the first server and another in which it picks the second. Whichever server it picks, a timeout ends the round.
+**When a resolver breaks those assumptions, we may need time to adapt, even if it follows the standard to the letter.**
 
-If the first server stays silent, we want the client to try the second one eventually. We have to specify that separately. That’s what `Progress` adds in this two-server example. It’s stronger than our reading of `MUST be capable of`.
+## What Should an AI Read Besides the RFCs?
 
-### Complete Specification
+Imagine that one day we can hand an AI the DNS RFCs and get back a resolver design, a TLA+ specification, working code, and even a proof that the code satisfies the specification.
 
-The model leaves out retries, error responses, caching, and cancellation. The glibc model uses the default sequential strategy. In the Hickory model, all the configured servers fit in one batch and share a single deadline.
+If you’d asked us about operational requirements before we looked into agentgateway, I doubt we’d have thought to say, “Wait for the first DNS server to time out before querying the second.” As far as we were concerned, that was just what two `nameserver` lines meant.
 
-We can also leave out the clock. For the properties we’re checking, all we need to know is the order in which the client sends queries and observes timeouts.
+In our case, learning how Hickory queried the two servers was enough to clear up the misunderstanding. But the same assumption can turn up elsewhere.
+
+Suppose we run the first DNS server in the same availability zone as the application and keep the second in another zone for redundancy. We pay extra for traffic between zones. The application has used glibc for years, so as long as the first server replies on time, the second sees almost no queries. If we base this year’s budget on last year’s traffic, we’ll set aside very little for cross-zone DNS traffic.
+
+Now suppose the AI’s resolver queries both servers in parallel, as Hickory does. Even if the first server wins every time and the client never uses an address from the second, the query to the second server has already crossed the zone boundary.
+
+When we drew up that budget, it probably never occurred to us that we were making an assumption about DNS query order.
+
+So when I ask an AI to design a system, I’d like it to read the source code of widely used implementations alongside the RFCs. Wherever the standard leaves a choice, I want it to look at what’s become common practice, which behaviors existing systems rely on, and what engineering teams have come to take for granted.
+
+Formal verification starts with deciding which properties to check and which conditions to write into the specification as invariants. Some requirements come straight from the RFCs. Others come from understanding how the system works in practice.
+
+Even if an AI and its verification tools can prove that the new implementation fully satisfies the specification, it still takes a lot of work to figure out which requirements belong in it.
+
+**The more widely an implementation is used, the easier it is to mistake its defaults for requirements of the standard. Even when the standard is silent, other systems and the people who run them may already rely on those defaults.**
+
+---
+
+<details>
+<summary>Appendix · Complete TLA+ Specification</summary>
+
+The model tracks the order of sends, replies, and timeouts. It leaves out retries, error responses, caching, and cancellation. In the Hickory model, all servers fit in one batch and share a single deadline.
 
 `QueryTiming.tla`
 
 ```tlaplus
 ------------------------- MODULE QueryTiming -------------------------
-EXTENDS Naturals, Sequences, FiniteSets
+EXTENDS Naturals, Sequences
 
 CONSTANTS N, Target
 
@@ -284,8 +191,6 @@ Send(i) ==
     /\ order' = Append(order, i)
     /\ UNCHANGED <<expired, answer>>
 
-SendAny == \E i \in Servers : Send(i)
-
 Reply ==
     /\ answer' \in pending
     /\ UNCHANGED <<order, expired>>
@@ -304,101 +209,28 @@ GlibcNext ==
     \/ Reply
     \/ Expire(pending)
 
-GlibcSpec ==
-    Init /\ [][GlibcNext]_vars /\ WF_vars(GlibcNext)
+GlibcSpec == Init /\ [][GlibcNext]_vars
 
 \* Hickory
+
+SendAny == \E i \in Servers : Send(i)
 
 HickoryNext ==
     \/ SendAny
     \/ Reply
     \/ Expire(Servers)
 
-HickorySpec ==
-    Init /\ [][HickoryNext]_vars /\ WF_vars(HickoryNext)
+HickorySpec == Init /\ [][HickoryNext]_vars
 
-\* Two additional strategies
-
-PickOne(candidates) ==
-    \/ /\ sent = {}
-       /\ \E i \in candidates : Send(i)
-    \/ Reply
-    \/ Expire(pending)
-
-OnlyFirstSpec ==
-    Init /\ [][PickOne({1})]_vars
-         /\ WF_vars(PickOne({1}))
-
-PickOneSpec ==
-    Init /\ [][PickOne(Servers)]_vars
-         /\ WF_vars(PickOne(Servers))
-
-\* Properties
+\* Invariant checks
 
 NeverTarget == Target \notin sent
 
-Progress == <>(answer # 0 \/ sent = Servers)
-
 NoEarlyQuery ==
-    [](\A i \in sent : 1..(i - 1) \subseteq expired)
-
-InOrder ==
-    \A k \in DOMAIN order : order[k] = k
-
-NoOrderedOverlap ==
-    [](InOrder => Cardinality(pending) <= 1)
+    \A i \in sent : 1..(i - 1) \subseteq expired
 
 ======================================================================
 ```
-
-### TLC Configuration
-
-`QueryTiming.cfg`
-
-```tlc
-CONSTANTS N = 2
-          Target = 2
-
-SPECIFICATION GlibcSpec
-CHECK_DEADLOCK FALSE
-
-PROPERTY NoEarlyQuery
-```
-
-Set `SPECIFICATION` to each of the four strategies in turn. To run the checks individually, replace the last line of the configuration with one of the following.
-
-| Configuration line | What to check |
-| --- | --- |
-| `INVARIANT NeverTarget` | Can the client query the selected server? A counterexample means yes. |
-| `PROPERTY Progress` | If no server replies, does the client eventually query them all? |
-| `PROPERTY NoEarlyQuery` | Does the client wait for every earlier server to time out before querying the next one? |
-| `PROPERTY NoOrderedOverlap` | When the client follows the configured order, does it wait for at most one reply at a time? |
-
-For `NeverTarget`, run TLC once with `Target = 1` and again with `Target = 2`. Look for a counterexample in each run.
-
-There’s one wrinkle in reproducing the Hickory trace from the article. Our model allows Hickory to query the second server first, so TLC can find a one-step counterexample to `NoEarlyQuery`.
-
-```text
-Send(2)
-```
-
-We wanted to see what happened even when the client queried the servers in the order listed. For that, we checked `NoOrderedOverlap`.
-
-```tlaplus
-InOrder ==
-    \A k \in DOMAIN order : order[k] = k
-
-NoOrderedOverlap ==
-    [](InOrder => Cardinality(pending) <= 1)
-```
-
-This time TLC gave us the two-step counterexample we saw earlier.
-
-```text
-Send(1) → Send(2)
-```
-
-The client followed the configured order and still queried the second server before the first timed out.
 
 </details>
 
@@ -426,6 +258,6 @@ The client followed the configured order and still queried the second server bef
 
 ### TLA+ and System Design
 
-- Leslie Lamport’s [A High-Level View of TLA+](https://lamport.azurewebsites.net/tla/high-level-view.html) introduces the idea of describing system behavior in TLA+. [Chapter 8 of *Specifying Systems*](https://lamport.azurewebsites.net/tla/book-02-02-27.pdf#page=107) covers liveness and fairness.
-- The [TLC guide](https://docs.tlapl.us/using:tlc:start) explains how to run the model checker. The [configuration file reference](https://docs.tlapl.us/using:tlc:config_file) covers the `INVARIANT` and `PROPERTY` entries used in the appendix.
+- Leslie Lamport’s [A High-Level View of TLA+](https://lamport.azurewebsites.net/tla/high-level-view.html) introduces the idea of describing system behavior in TLA+. [Chapter 14 of *Specifying Systems*](https://lamport.azurewebsites.net/tla/book-02-02-27.pdf#page=241) explains how TLC checks invariants.
+- [TLC guide](https://docs.tlapl.us/using:tlc:start)
 - In [Hyrum’s Law](https://www.hyrumslaw.com/), Hyrum Wright describes how users of a widely adopted API come to depend on behaviors outside its stated contract.

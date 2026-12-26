@@ -29,9 +29,10 @@ test("complete TLA+ modules highlight the header and the body", async () => {
 });
 
 test("TLC configuration directives are highlighted only in a tlc fence", async () => {
-  const config = "SPECIFICATION GlibcSpec\nPROPERTY NoEarlyQuery";
+  const config = "SPECIFICATION GlibcSpec\nINVARIANT NoEarlyQuery\nPROPERTY Progress";
   const html = await renderFence("tlc", config);
   assert.match(html, />SPECIFICATION<\/span>/);
+  assert.match(html, />INVARIANT<\/span>/);
   assert.match(html, />PROPERTY<\/span>/);
   assert.doesNotMatch(await renderFence("text", config), /<span style=/);
 });
