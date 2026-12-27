@@ -1,5 +1,5 @@
 ---
-title: "Why Did We Assume the Second DNS Server Was a Backup?"
+title: "Why Did We Assume Two nameserver Entries Meant a Primary and a Backup?"
 description: "We followed a DNS lookup through agentgateway to find out what two nameserver entries in /etc/resolv.conf actually guarantee."
 date: "2026-12-07"
 tags: ["software-engineering", "formal-methods"]
@@ -13,43 +13,41 @@ nameserver 192.0.2.2
 options timeout:1
 ```
 
-Our ops team read those two `nameserver` entries as a primary and a backup. The client would ask the first server, give it a second to reply, then try the second server if it heard nothing.
+We naturally read those two `nameserver` entries as a primary and a backup: the client would query the first server, wait one second for a reply, and then query the second if it heard nothing.
 
-We’d all taken that for granted. It took tracing a lookup through agentgateway to realize that those three lines alone couldn’t guarantee that sequence.
+That assumption had served us well in our other services. Only when we traced a lookup through agentgateway did we realize that these three lines alone could not guarantee that query order.
 
 ## How Does agentgateway Query the Two DNS Servers?
 
-We followed the [code that opens an upstream connection](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/crates/agentgateway/src/client/mod.rs#L422-L437). On a DNS cache miss, agentgateway calls [`lookup_ip()` in the Hickory DNS resolver](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/crates/agentgateway/src/client/dns.rs#L127-L156).
+We followed the [code that opens an upstream connection](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/crates/agentgateway/src/client/mod.rs#L422-L437). On a DNS cache miss, agentgateway calls [`lookup_ip()` in the Hickory DNS resolver](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/crates/agentgateway/src/client/dns.rs#L127-L156). Hickory is what actually sends the DNS queries.
 
-At startup, Hickory reads the two server addresses from [`/etc/resolv.conf`](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/crates/agentgateway/src/config.rs#L64-L74). Our build used [Hickory 0.26.1](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/Cargo.lock#L3040-L3041), which defaults to querying [up to two servers in parallel](https://docs.rs/hickory-resolver/0.26.1/hickory_resolver/config/struct.ResolverOpts.html#structfield.num_concurrent_reqs). [agentgateway keeps that default](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/crates/agentgateway/src/config.rs#L724-L761). We had exactly two servers, so Hickory could [send the same query to both](https://github.com/hickory-dns/hickory-dns/blob/v0.26.1/crates/resolver/src/name_server_pool.rs#L337-L378) without waiting for the first to time out.
+At startup, Hickory reads the two server addresses from [`/etc/resolv.conf`](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/crates/agentgateway/src/config.rs#L64-L74). Our build used [Hickory 0.26.1](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/Cargo.lock#L3040-L3041), which defaults to querying [up to two servers in parallel](https://docs.rs/hickory-resolver/0.26.1/hickory_resolver/config/struct.ResolverOpts.html#structfield.num_concurrent_reqs). [agentgateway keeps that default](https://github.com/agentgateway/agentgateway/blob/6a2d02dbb35a289738d0fdba88e5a474e432a72a/crates/agentgateway/src/config.rs#L724-L761). Since we had exactly two servers, Hickory could [send the same query to both](https://github.com/hickory-dns/hickory-dns/blob/v0.26.1/crates/resolver/src/name_server_pool.rs#L337-L378) without waiting for the first to time out.
 
-Hickory uses [`timeout:1`](https://github.com/hickory-dns/hickory-dns/blob/v0.26.1/crates/resolver/src/system_conf/unix.rs#L78-L86) to [set a deadline for the whole round of queries](https://github.com/hickory-dns/hickory-dns/blob/v0.26.1/crates/resolver/src/name_server_pool.rs#L286-L313). It can spend that second waiting for replies from both servers.
+Hickory uses [`timeout:1`](https://github.com/hickory-dns/hickory-dns/blob/v0.26.1/crates/resolver/src/system_conf/unix.rs#L78-L86) to [set the waiting time for this round of queries](https://github.com/hickory-dns/hickory-dns/blob/v0.26.1/crates/resolver/src/name_server_pool.rs#L286-L313). That one second is a shared window for both servers, not one second for the first server followed by another second for the second.
 
-We tested this locally with two mock DNS servers. The first received packets but never replied. Both servers saw the same query in well under a second.
+A local experiment confirmed this behavior. We configured the first mock DNS server to receive packets without replying. Well before one second had elapsed, the second server received the same query.
 
-The code also tells us what happens if both servers return valid IP addresses. Hickory uses the first answer it processes. Even when the first server answers on time, agentgateway can end up using the address from the second.
+If both servers return IP addresses, Hickory uses the first answer it processes. Even when the first DNS server is working normally, agentgateway can end up using the address returned by the second.
 
 ## Why Hadn’t We Seen This Before?
 
-In the other services we ran, if the first server returned an address within a second, the second server never even saw the query.
+This differed from what we had seen in our other services. In the past, as long as the first server returned an address within one second, the second usually received no query at all.
 
-Python, Java, and Node.js were all common in those services. We tested `urllib.request` in Python, `HttpClient` in Java, and [`http.get()`](https://nodejs.org/docs/latest-v24.x/api/dns.html#implementation-considerations) in Node.js. Each ran in its own Linux container with the same DNS configuration. The first server received queries but never replied. The second answered as usual. All three clients waited about a second before querying the second server.
+To find the source of the difference, we tested three languages commonly used in our services: `urllib.request` in Python, `HttpClient` in Java, and [`http.get()`](https://nodejs.org/docs/latest-v24.x/api/dns.html#implementation-considerations) in Node.js. The three Linux containers used the same DNS configuration. The first server received packets but never replied, while the second responded normally. All three clients waited about one second before querying the second server.
 
-We traced the lookups one step further. All three HTTP clients called the system’s `getaddrinfo()`, and in each container that function came from glibc. Its resolver reads [`/etc/resolv.conf`](https://github.com/bminor/glibc/blob/glibc-2.36/resolv/res_init.c#L370-L420) and by default [tries the servers in the order listed](https://github.com/bminor/glibc/blob/glibc-2.36/resolv/res_send.c#L346-L385). If the first server stays silent, glibc [waits for the query to time out](https://github.com/bminor/glibc/blob/glibc-2.36/resolv/res_send.c#L990-L1031) before trying the next one.
+We traced the lookups one step further. All three HTTP clients ultimately called the system’s `getaddrinfo()`, which was provided by glibc in each container. After reading [`/etc/resolv.conf`](https://github.com/bminor/glibc/blob/glibc-2.36/resolv/res_init.c#L370-L420), the glibc resolver by default [queries the servers in order](https://github.com/bminor/glibc/blob/glibc-2.36/resolv/res_send.c#L346-L385). If the first server remains silent, glibc [waits for the query to time out](https://github.com/bminor/glibc/blob/glibc-2.36/resolv/res_send.c#L990-L1031) before trying the next one.
 
-We’d tried three languages and used the same resolver every time. agentgateway also read `/etc/resolv.conf`, but Hickory sent the queries. Reading the system’s DNS configuration and using the system’s DNS resolver are two separate decisions.
+So trying three languages did not mean using three different DNS resolvers. They all read the same configuration and followed the same glibc path. agentgateway also read `/etc/resolv.conf`, but Hickory sent the queries. **Reading the system’s DNS configuration is not the same as using the system’s DNS resolver.**
 
 ## Does `/etc/resolv.conf` Specify the Query Order?
 
-Both resolvers read the same file, so we looked up what the [Linux manual page for `resolv.conf(5)`](https://man7.org/linux/man-pages/man5/resolv.conf.5.html) says about the order of the entries.
+Since both kinds of clients read this file, we took a closer look at the [Linux manual page for `resolv.conf(5)`](https://man7.org/linux/man-pages/man5/resolv.conf.5.html). It does indeed say:
 
 > If there are multiple servers, the resolver library queries them in the order listed.
 
-The manual goes on to say that if the query to the first server times out, the resolver tries the next one.
+The manual goes on to say that after the first server times out, the resolver tries the next one. Read in isolation, this passage seems to contradict Hickory’s behavior.
 
-At first glance, Hickory seemed to contradict the manual. But the opening paragraph explains what “the resolver library” means here. It refers to the DNS routines in the C library. The [Linux man-pages project](https://www.kernel.org/doc/man-pages/) focuses primarily on glibc when documenting the C library.
-
-The manual describes glibc’s default query order. It can’t dictate what an independent resolver like Hickory does.
+But the opening of the manual explains that “the resolver” here refers to a set of routines in the C library. The [Linux man-pages project](https://www.kernel.org/doc/man-pages/) also focuses primarily on glibc when documenting the C library. This ordered query behavior is therefore glibc’s default, not a universal rule for every program that reads `/etc/resolv.conf`, and it does not constrain an independent resolver such as Hickory.
 
 ## What Do the DNS RFCs Say?
 
@@ -59,19 +57,19 @@ The manual describes glibc’s default query order. It can’t dictate what an i
 
 `MUST be capable of` requires the resolver to be able to send requests to more than one recursive DNS server. The clause says nothing about waiting for the first to time out before asking the second.
 
-## Where Our Rule of Thumb Came From
+## How Experience Was Mistaken for a Standard
 
-Even though the RFC left the timing open, our experience had served us well. We could have tried several more languages with the same `/etc/resolv.conf`. As long as glibc handled the lookups, we’d probably have seen the same one-second wait when the first server stayed silent.
+Our earlier observations were not wrong; their scope was simply narrower than we had assumed. They described glibc, not every DNS client.
 
-When you’re running a service, you rarely have a reason to ask which library sends the DNS packets. After seeing the same behavior across so many services and languages, we read “two `nameserver` entries” as “a primary and a backup.”
-
-Our rule of thumb described glibc’s default behavior quite accurately. We’d mistaken it for a requirement of the DNS protocol.
+When different languages, frameworks, and services all end up using the same underlying implementation, the same behavior appears again and again. Over time, “it has always worked this way” can easily turn into “the system is supposed to work this way.” That was the source of our mistake.
 
 ## Expressing the Difference in TLA+
 
-We wrote down both query strategies in [TLA+](https://lamport.azurewebsites.net/tla/high-level-view.html) so we could check each one against the requirement in RFC 1123 and then against our idea of a backup.
+To make the distinction between protocol requirements and operational experience clearer, we wrote both query strategies and the properties we wanted to check in [TLA+](https://lamport.azurewebsites.net/tla/high-level-view.html).
 
 We’ll model one round of queries to `N` DNS servers. The client queries each server at most once. Each server either returns a usable address or stays silent. The round ends as soon as the client gets an address.
+
+We then check two properties: whether every DNS server can be queried, and whether all preceding servers have timed out before the client queries the next one.
 
 The glibc model queries one server at a time, in the order listed.
 
@@ -85,7 +83,7 @@ GlibcNext ==
 
 Here `pending` keeps track of the servers the client is still waiting to hear from. The sequence `order` records which servers it queried and in what order. Sending the next query requires `pending = {}`. As long as the client is waiting for a reply, it can’t query the next server.
 
-Both servers in our agentgateway configuration fit in one batch. The Hickory model drops that condition.
+Both servers in our agentgateway configuration fit in one batch of concurrent queries. The Hickory model therefore drops the `pending = {}` requirement before sending.
 
 ```tlaplus
 SendAny == \E i \in Servers : Send(i)
@@ -115,42 +113,38 @@ NoEarlyQuery ==
     \A i \in sent : 1..(i - 1) \subseteq expired
 ```
 
-We used TLC’s `INVARIANT` check for `NeverTarget` once per server, then for `NoEarlyQuery` across all reachable states.
+We set `Target` to each server in turn and used TLC’s `INVARIANT` check for `NeverTarget`, then checked whether `NoEarlyQuery` held in every reachable state.
 
 | Query strategy | Can the client query each server? | Does `NoEarlyQuery` always hold? |
 | --- | :---: | :---: |
 | glibc | Yes | Yes |
 | Hickory | Yes | No |
 
-Both glibc and Hickory meet this requirement in RFC 1123. They differ precisely where the RFC leaves the choice to the resolver.
+Both strategies can query every DNS server, so both satisfy the requirement we derived from RFC 1123. The difference between the two strategies in these checks lies in `NoEarlyQuery`, a property drawn from operational experience rather than the RFC.
 
-We can turn the requirements in an RFC into a formal specification and verify that an implementation satisfies it.
+The model does not decide which strategy is better. It simply writes down “protocol requirements” and “expectations of existing implementations” as separate concerns.
 
-But once we’ve used an implementation long enough, we start making assumptions about how it behaves. Some of those assumptions find their way into the code of legacy systems. Others go unwritten, passed on by engineers who’ve spent years running those systems.
+## What Should We Ask After Proving the Implementation Satisfies the Spec?
 
-**When a resolver breaks those assumptions, we may need time to adapt, even if it follows the standard to the letter.**
+Suppose we hand the DNS RFCs to an AI. It designs a resolver, writes a TLA+ specification, implements the code, and even proves that the implementation satisfies the specification. Is that enough?
 
-## What Should an AI Read Besides the RFCs?
+Before this investigation, if we had been asked to add operational requirements, we probably would not have thought to write, “Do not query the second DNS server until the first has timed out.” To us, two `nameserver` entries simply seemed to imply a primary and a backup.
 
-Imagine that one day we can hand an AI the DNS RFCs and get back a resolver design, a TLA+ specification, working code, and even a proof that the code satisfies the specification.
+That unwritten assumption may already be embedded in deployment designs and cost budgets.
 
-If you’d asked us about operational requirements before we looked into agentgateway, I doubt we’d have thought to say, “Wait for the first DNS server to time out before querying the second.” As far as we were concerned, that was just what two `nameserver` lines meant.
+For example, suppose we run the first DNS server in the same availability zone as the application and keep the second in another zone for redundancy. Traffic between zones costs extra. Because the application has historically resolved names through glibc, the second server sees almost no queries while the first is working normally. A budget based on previous years’ traffic would therefore allocate very little to cross-zone DNS queries.
 
-In our case, learning how Hickory queried the two servers was enough to clear up the misunderstanding. But the same assumption can turn up elsewhere.
+If the AI-designed resolver queries both servers in parallel, as Hickory does, the query to the second server crosses the zone boundary even when the first server always responds first and the client never uses an address from the second. The problem is not that the new implementation violates an RFC. It is that the budget depends on behavior that no RFC requires.
 
-Suppose we run the first DNS server in the same availability zone as the application and keep the second in another zone for redundancy. We pay extra for traffic between zones. The application has used glibc for years, so as long as the first server replies on time, the second sees almost no queries. If we base this year’s budget on last year’s traffic, we’ll set aside very little for cross-zone DNS traffic.
+This is where [Hyrum’s Law](https://www.hyrumslaw.com/) comes in: with enough users, any observable behavior of a system can become someone’s dependency, whether or not it appears in the interface contract.
 
-Now suppose the AI’s resolver queries both servers in parallel, as Hickory does. Even if the first server wins every time and the client never uses an address from the second, the query to the second server has already crossed the zone boundary.
+Such dependencies live not only in code but also in deployment topologies, monitoring and alerts, cost budgets, and operational experience. A behavior’s absence from a standard does not mean that nobody relies on it; conversely, widespread reliance does not turn it into a requirement of the standard.
 
-When we drew up that budget, it probably never occurred to us that we were making an assumption about DNS query order.
+Formal verification is good at checking whether an implementation departs from stated requirements, but a successful proof alone cannot uncover every real-world dependency that remains unwritten. Discovering those omissions requires reading widely used implementations, understanding how existing systems use them, examining assumptions that everyone considered too obvious to write down, and then deciding which dependencies should become explicit engineering requirements. AI can accelerate this work, but it cannot remove the need to understand how systems are actually used.
 
-So when I ask an AI to design a system, I’d like it to read the source code of widely used implementations alongside the RFCs. Wherever the standard leaves a choice, I want it to look at what’s become common practice, which behaviors existing systems rely on, and what engineering teams have come to take for granted.
+**Proving that an implementation satisfies a specification answers the question, “Have we implemented the requirements we wrote down?” Discovering what the specification leaves out asks, “Have we identified and written down the real-world dependencies that need to be preserved?”**
 
-Formal verification starts with deciding which properties to check and which conditions to write into the specification as invariants. Some requirements come straight from the RFCs. Others come from understanding how the system works in practice.
-
-Even if an AI and its verification tools can prove that the new implementation fully satisfies the specification, it still takes a lot of work to figure out which requirements belong in it.
-
-**The more widely an implementation is used, the easier it is to mistake its defaults for requirements of the standard. Even when the standard is silent, other systems and the people who run them may already rely on those defaults.**
+The first checks the implementation; the second tests our understanding of the system. Neither can substitute for the other.
 
 ---
 
