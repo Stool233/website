@@ -76,8 +76,7 @@ const isoDate =
         </div>
       </header>
 
-      <!-- Mobile TOC -->
-      <div class="md:hidden mb-8">
+      <div class="toc-inline mb-8">
         <details class="rounded-xl border border-slate-200 dark:border-slate-700 p-4">
           <summary class="font-medium text-sm text-ink dark:text-ink-dark cursor-pointer">
             Table of Contents
@@ -93,53 +92,12 @@ const isoDate =
       </div>
     </article>
 
-    <!-- Desktop TOC -->
-    <div
-      id="toc-wrapper"
-      class="hidden md:block fixed z-10"
-      style="opacity: 0;"
-    >
+    <div id="toc-wrapper" class="fixed z-10">
       <TableOfContents headings={headings} client:load />
     </div>
   </div>
   <DiagramViewer />
 </BaseLayout>
-
-<script>
-  function setupTOC() {
-    positionTOC();
-    window.addEventListener("resize", positionTOC);
-  }
-
-  function positionTOC() {
-    const tocWrapper = document.getElementById("toc-wrapper");
-    if (!tocWrapper) return;
-
-    const mainContent = document.querySelector("main");
-    if (!mainContent) return;
-
-    const mainRect = mainContent.getBoundingClientRect();
-    const tocWidth = 280;
-
-    if (window.innerWidth >= 1400) {
-      tocWrapper.style.left = `${mainRect.left - tocWidth - 30}px`;
-      tocWrapper.style.display = "block";
-    } else if (window.innerWidth >= 1100) {
-      tocWrapper.style.left = "20px";
-      tocWrapper.style.display = "block";
-    } else {
-      tocWrapper.style.display = "none";
-    }
-
-    tocWrapper.style.top = "120px";
-    tocWrapper.style.width = `${tocWidth}px`;
-    tocWrapper.style.maxHeight = "calc(100vh - 180px)";
-    tocWrapper.style.overflowY = "auto";
-    tocWrapper.style.opacity = "1";
-  }
-
-  document.addEventListener("astro:page-load", setupTOC);
-</script>
 
 <script>
   let mermaidModule: any = null;
@@ -222,7 +180,23 @@ const isoDate =
 
 <style>
   #toc-wrapper {
-    transition: opacity 0.3s ease;
+    display: none;
+  }
+
+  /* The centered 48rem main column needs a 20rem margin for the sidebar. */
+  @media (min-width: 88rem) {
+    .toc-inline {
+      display: none;
+    }
+
+    #toc-wrapper {
+      display: block;
+      right: calc(50% + 24rem + 0.5rem);
+      top: 120px;
+      width: 17.5rem;
+      max-height: calc(100vh - 180px);
+      overflow-y: auto;
+    }
   }
 
   #toc-wrapper::-webkit-scrollbar {
@@ -236,11 +210,5 @@ const isoDate =
   #toc-wrapper::-webkit-scrollbar-thumb {
     background-color: rgba(156, 163, 175, 0.3);
     border-radius: 4px;
-  }
-
-  @media (max-width: 768px) {
-    #toc-wrapper {
-      display: none !important;
-    }
   }
 </style>

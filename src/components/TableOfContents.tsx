@@ -55,7 +55,8 @@ export default function TableOfContents({ headings }: Props) {
     e.preventDefault();
     const target = document.getElementById(slug);
     if (target) {
-      window.scrollTo({ top: target.offsetTop - 100, behavior: "smooth" });
+      const top = window.scrollY + target.getBoundingClientRect().top - 100;
+      window.scrollTo({ top, behavior: "smooth" });
       history.pushState(null, "", `#${slug}`);
       setActiveId(slug);
     }
