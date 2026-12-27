@@ -3,6 +3,7 @@ title: "Why Did We Assume Two nameserver Entries Meant a Primary and a Backup?"
 description: "We followed a DNS lookup through agentgateway to find out what two nameserver entries in /etc/resolv.conf actually guarantee."
 date: "2026-12-07"
 tags: ["software-engineering", "formal-methods"]
+order: 1
 ---
 
 We recently looked into how agentgateway, an HTTP proxy we run in Kubernetes, resolves hostnames. The pod’s `/etc/resolv.conf` listed two DNS servers. We’ve substituted example IP addresses here.

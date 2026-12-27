@@ -41,8 +41,9 @@ order: 1
 
 当前排序：
 
-1. `cloud-agents-api-architecture.md`（Durable State, Disposable Compute: How We Built Our Cloud Agents API）
-2. `agent-harness-performance-takehome.md`（Building a Lab for the Model）
+1. `dns-resolver-failover.mdx`（Why Did We Assume Two nameserver Entries Meant a Primary and a Backup?）
+2. `cloud-agents-api-architecture.md`（Durable State, Disposable Compute: How We Built Our Cloud Agents API）
+3. `agent-harness-performance-takehome.md`（Building a Lab for the Model）
 
 ## TLA+ 代码高亮
 
